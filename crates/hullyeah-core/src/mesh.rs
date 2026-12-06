@@ -66,6 +66,10 @@ pub struct PbrMaterial {
     pub emissive: [f32; 3],
     /// Optional embedded baseColor/albedo texture belonging to this material.
     pub albedo_tex: Option<Arc<Texture2D>>,
+    /// Optional embedded tangent-space normal texture belonging to this material.
+    pub normal_tex: Option<Arc<Texture2D>>,
+    /// Optional embedded metallic-roughness texture belonging to this material (G=roughness, B=metallic).
+    pub metallic_roughness_tex: Option<Arc<Texture2D>>,
 }
 
 impl Default for PbrMaterial {
@@ -77,6 +81,8 @@ impl Default for PbrMaterial {
             roughness: 0.6,
             emissive: [0.0, 0.0, 0.0],
             albedo_tex: None,
+            normal_tex: None,
+            metallic_roughness_tex: None,
         }
     }
 }

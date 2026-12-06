@@ -562,38 +562,35 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("mat_{mi}"));
             let pbr = jm.get("pbrMetallicRoughness");
-            let mut albedo_tex: Option<Arc<Texture2D>> = None;
-            if let Some(tex_idx) = pbr
-                .and_then(|p| p.get("baseColorTexture"))
-                .and_then(|t| t.get("index"))
-                .and_then(|v| v.as_usize())
-            {
-                if let Some(img_idx) = textures_arr
+            let mut decode_gltf_tex = |tex_info_opt: Option<&JVal>| -> Option<Arc<Texture2D>> {
+                let tex_idx = tex_info_opt
+                    .and_then(|t| t.get("index"))
+                    .and_then(|v| v.as_usize())?;
+                let img_idx = textures_arr
                     .and_then(|ts| ts.get(tex_idx))
                     .and_then(|t| t.get("source"))
-                    .and_then(|v| v.as_usize())
-                {
-                    if let Some(cached) = decoded_imgs.get(&img_idx) {
-                        albedo_tex = Some(Arc::clone(cached));
-                    } else if let Some(bv_idx) = images_arr
-                        .and_then(|is| is.get(img_idx))
-                        .and_then(|img| img.get("bufferView"))
-                        .and_then(|v| v.as_usize())
-                    {
-                        if let Some(bv) = buffer_views.get(bv_idx) {
-                            let b_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-                            let b_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
-                            if b_off.checked_add(b_len).map_or(false, |end| end <= bin.len()) {
-                                if let Ok(tex) = decode_png(&bin[b_off..b_off + b_len]) {
-                                    let arc = Arc::new(tex);
-                                    decoded_imgs.insert(img_idx, Arc::clone(&arc));
-                                    albedo_tex = Some(arc);
-                                }
-                            }
-                        }
-                    }
+                    .and_then(|v| v.as_usize())?;
+                if let Some(cached) = decoded_imgs.get(&img_idx) {
+                    return Some(Arc::clone(cached));
                 }
-            }
+                let bv_idx = images_arr
+                    .and_then(|is| is.get(img_idx))
+                    .and_then(|img| img.get("bufferView"))
+                    .and_then(|v| v.as_usize())?;
+                let bv = buffer_views.get(bv_idx)?;
+                let b_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+                let b_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+                if !b_off.checked_add(b_len).is_some_and(|end| end <= bin.len()) {
+                    return None;
+                }
+                let tex = decode_png(&bin[b_off..b_off + b_len]).ok()?;
+                let arc = Arc::new(tex);
+                decoded_imgs.insert(img_idx, Arc::clone(&arc));
+                Some(arc)
+            };
+            let albedo_tex = decode_gltf_tex(pbr.and_then(|p| p.get("baseColorTexture")));
+            let normal_tex = decode_gltf_tex(jm.get("normalTexture"));
+            let metallic_roughness_tex = decode_gltf_tex(pbr.and_then(|p| p.get("metallicRoughnessTexture")));
             let base_color = pbr
                 .and_then(|p| p.get("baseColorFactor"))
                 .and_then(|v| v.as_arr())
@@ -640,6 +637,8 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 roughness,
                 emissive,
                 albedo_tex,
+                normal_tex,
+                metallic_roughness_tex,
             });
         }
     }
@@ -970,6 +969,11 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
     let is_baked = asset.bake_report.is_some() && asset.mesh.has_uvs();
     let multi_mat_source = asset.high_mesh.as_deref().map_or(false, |h| h.used_material_count() > 1)
         || asset.mesh.used_material_count() > 1;
+    let has_mr_tex = asset
+        .high_mesh
+        .as_deref()
+        .is_some_and(|h| h.materials.iter().any(|m| m.metallic_roughness_tex.is_some()))
+        || asset.mesh.materials.iter().any(|m| m.metallic_roughness_tex.is_some());
 
     // Build material remap for unbaked multi-material meshes (mapping mesh material slot -> glTF material index)
     let mut unbaked_mats: Vec<PbrMaterial> = Vec::new();
@@ -1403,7 +1407,8 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
 
         // Multi-material Forma assemblies share a single glTF 2.0 Packed ORM PNG (`R=AO, G=Roughness, B=Metallic`)
         // across both `occlusionTexture` and `metallicRoughnessTexture` (1 draw call, zero duplicate image!).
-        let use_packed_orm = multi_mat_source && br.orm_png.is_some();
+        // Also pack ORM when transferring embedded high-poly metallicRoughnessTexture maps
+        let use_packed_orm = (multi_mat_source || has_mr_tex) && br.orm_png.is_some();
         let occ_bytes: &[u8] = if use_packed_orm {
             br.orm_png.as_deref().unwrap_or(&br.ao_png)
         } else {
