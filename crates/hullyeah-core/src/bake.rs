@@ -350,12 +350,19 @@ pub fn bake_pbr_maps_with_options(
 
     let bb: Aabb = low.aabb();
     let diag = bb.size().len().max(1e-4);
-    let max_ray_dist = diag * 0.08;
+    let max_ray_dist = diag * 0.025;
     let ao_radius = diag * 0.40;
     let ray_eps = diag * 4.0e-3;
 
     let corner_normals = baked_corner_normals(&low.verts, &low.tris);
     let corner_tangents = compute_seam_tangents(&low.verts, &low.tris, &low.uvs, &corner_normals);
+    let high_norm_frame = if high.has_uvs() && high.materials.iter().any(|m| m.normal_tex.is_some()) {
+        let h_cn = baked_corner_normals(&high.verts, &high.tris);
+        let h_ct = compute_seam_tangents(&high.verts, &high.tris, &high.uvs, &h_cn);
+        Some((h_cn, h_ct))
+    } else {
+        None
+    };
 
     // Enable albedo baking whenever `high` has per-material/mesh albedo textures + UVs, vertex colors,
     // or >1 distinct PBR material (collapsing multi-material Forma assemblies into 1 draw call!).
@@ -559,10 +566,12 @@ pub fn bake_pbr_maps_with_options(
                             } else {
                                 project_to_high_bary(&bvh, pos, n_low, max_ray_dist)
                             };
+                            let n_shaded =
+                                sample_high_normal(high, high_norm_frame.as_ref(), hi_hit, n_hi);
 
-                            let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
-                            let ts_y = n_hi.dot(b_vec).clamp(-1.0, 1.0);
-                            let ts_z = n_hi.dot(n_low).clamp(-1.0, 1.0);
+                            let ts_x = n_shaded.dot(t_vec).clamp(-1.0, 1.0);
+                            let ts_y = n_shaded.dot(b_vec).clamp(-1.0, 1.0);
+                            let ts_z = n_shaded.dot(n_low).clamp(-1.0, 1.0);
                             let ts_len = (ts_x * ts_x + ts_y * ts_y + ts_z * ts_z).sqrt().max(1e-8);
                             let nx = ts_x / ts_len;
                             let ny = ts_y / ts_len;
@@ -622,15 +631,7 @@ pub fn bake_pbr_maps_with_options(
                             l_ao[idx * 3 + 1] = ao_u8;
                             l_ao[idx * 3 + 2] = ao_u8;
 
-                            let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
-                                high.tri_material(hi_ti)
-                                    .map(|m| (m.roughness as f64, m.metallic as f64))
-                                    .unwrap_or((0.6, 0.1))
-                            } else {
-                                low.tri_material(bt.ti)
-                                    .map(|m| (m.roughness as f64, m.metallic as f64))
-                                    .unwrap_or((0.6, 0.1))
-                            };
+                            let (rough, metal) = sample_high_rough_metal(high, low, hi_hit, bt.ti);
                             l_orm[idx * 3] = ao_u8;
                             l_orm[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
                             l_orm[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -770,6 +771,8 @@ pub fn bake_pbr_maps_with_options(
     }
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
+    // Scale dilation passes above 512px so high-res mip chains stay seam-free
+    let dilate_passes = (res / 128).clamp(8, 24) as usize;
     dilate_gutter(
         &mut norm_rgb,
         &mut ao_rgb,
@@ -778,7 +781,7 @@ pub fn bake_pbr_maps_with_options(
         &mut mask,
         w,
         h,
-        8,
+        dilate_passes,
     );
 
     // Parallel PNG compression across the 3-4 baked texture maps on native targets!
@@ -823,12 +826,23 @@ fn project_to_high_bary(
     n_low: Vec3,
     max_dist: f64,
 ) -> (Vec3, Vec3, Option<(usize, [f64; 3])>) {
-    let ray_start = pos + n_low * max_dist;
-    let ray_dir = n_low * -1.0;
-    if let Some((t, nh, ti, bary)) = bvh.ray_hit_bary(ray_start, ray_dir, 0.0, max_dist * 2.0) {
-        if nh.dot(n_low) > 0.05 {
-            return (ray_start + ray_dir * t, nh, Some((ti, bary)));
+    if let Some((pt, nh, ti, bary, dist2)) = bvh.closest_point_bary(pos) {
+        if dist2 <= max_dist * max_dist && nh.dot(n_low) > 0.25 {
+            return (pt, nh, Some((ti, bary)));
         }
+    }
+    let mut best_t = f64::INFINITY;
+    let mut best: Option<(Vec3, Vec3, (usize, [f64; 3]))> = None;
+    for dir in [n_low * -1.0, n_low] {
+        if let Some((t, nh, ti, bary)) = bvh.ray_hit_bary(pos, dir, 0.0, max_dist) {
+            if nh.dot(n_low) > 0.25 && t < best_t {
+                best_t = t;
+                best = Some((pos + dir * t, nh, (ti, bary)));
+            }
+        }
+    }
+    if let Some((pt, nh, hit)) = best {
+        return (pt, nh, Some(hit));
     }
     if let Some((pt, nh, ti, bary, _)) = bvh.closest_point_bary(pos) {
         let out_n = if nh.dot(n_low) >= 0.0 { nh } else { nh * -1.0 };
@@ -898,6 +912,81 @@ fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
     } else {
         [0.74, 0.78, 0.84]
     }
+}
+
+type HighNormFrame = (Vec<[Vec3; 3]>, Vec<[(Vec3, f64); 3]>);
+
+/// Sample world-space normal at `(tri_idx, bary)` on `high`, perturbing the smooth high
+/// vertex normal by the material's tangent-space `normalTexture` if present.
+fn sample_high_normal(
+    high: &Mesh,
+    high_norm_frame: Option<&HighNormFrame>,
+    hi_hit: Option<(usize, [f64; 3])>,
+    fallback_n: Vec3,
+) -> Vec3 {
+    let (Some((h_cn, h_ct)), Some((hi_ti, hb))) = (high_norm_frame, hi_hit) else {
+        return fallback_n;
+    };
+    let Some(ntex) = high.tri_material(hi_ti).and_then(|m| m.normal_tex.as_ref()) else {
+        return fallback_n;
+    };
+    let Some(uv3) = high.uvs.get(hi_ti) else {
+        return fallback_n;
+    };
+    let u = uv3[0].x * hb[0] + uv3[1].x * hb[1] + uv3[2].x * hb[2];
+    let v_obj = uv3[0].y * hb[0] + uv3[1].y * hb[1] + uv3[2].y * hb[2];
+    let ns = ntex.sample_bilinear(u, 1.0 - v_obj);
+    let tn_x = ns[0] * 2.0 - 1.0;
+    let tn_y = ns[1] * 2.0 - 1.0;
+    let tn_z = (ns[2] * 2.0 - 1.0).max(1e-3);
+
+    let n_raw = h_cn[hi_ti][0] * hb[0] + h_cn[hi_ti][1] * hb[1] + h_cn[hi_ti][2] * hb[2];
+    let n_base = if n_raw.len_sq() > 1e-18 { n_raw.norm() } else { fallback_n };
+    let t_interp = h_ct[hi_ti][0].0 * hb[0] + h_ct[hi_ti][1].0 * hb[1] + h_ct[hi_ti][2].0 * hb[2];
+    let t_orth = t_interp - n_base * n_base.dot(t_interp);
+    let tv = if t_orth.len_sq() > 1e-14 {
+        t_orth.norm()
+    } else {
+        let up = if n_base.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        up.cross(n_base).norm()
+    };
+    let hand = if h_ct[hi_ti][0].1 * hb[0] + h_ct[hi_ti][1].1 * hb[1] + h_ct[hi_ti][2].1 * hb[2] < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let bv = n_base.cross(tv) * hand;
+    let world_n = tv * tn_x + bv * tn_y + n_base * tn_z;
+    if world_n.len_sq() > 1e-18 { world_n.norm() } else { fallback_n }
+}
+
+/// Sample linear `(roughness, metallic)` at `(tri_idx, bary)` on `high`, multiplying
+/// material factors by any embedded glTF `metallicRoughnessTexture` (`G=roughness, B=metallic`).
+fn sample_high_rough_metal(
+    high: &Mesh,
+    low: &Mesh,
+    hi_hit: Option<(usize, [f64; 3])>,
+    low_ti: usize,
+) -> (f64, f64) {
+    if let Some((hi_ti, hb)) = hi_hit {
+        if let Some(m) = high.tri_material(hi_ti) {
+            let (mut r, mut me) = (m.roughness as f64, m.metallic as f64);
+            if let Some(ref mr_tex) = m.metallic_roughness_tex {
+                if let Some(uv3) = high.uvs.get(hi_ti) {
+                    let u = uv3[0].x * hb[0] + uv3[1].x * hb[1] + uv3[2].x * hb[2];
+                    let v_obj = uv3[0].y * hb[0] + uv3[1].y * hb[1] + uv3[2].y * hb[2];
+                    let s = mr_tex.sample_bilinear(u, 1.0 - v_obj);
+                    r *= s[1];
+                    me *= s[2];
+                }
+            }
+            return (r, me);
+        }
+        return (0.6, 0.1);
+    }
+    low.tri_material(low_ti)
+        .map(|m| (m.roughness as f64, m.metallic as f64))
+        .unwrap_or((0.6, 0.1))
 }
 
 /// UV seams and hard normal seams both require separate glTF vertices and tangent sums.

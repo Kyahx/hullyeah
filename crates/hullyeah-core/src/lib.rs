@@ -442,6 +442,7 @@ mod tests {
                 roughness: 0.25,
                 emissive: [0.0, 0.0, 0.0],
                 albedo_tex: None,
+                ..Default::default()
             },
             PbrMaterial {
                 name: "rubber_grip".into(),
@@ -450,6 +451,7 @@ mod tests {
                 roughness: 0.90,
                 emissive: [0.0, 0.0, 0.0],
                 albedo_tex: None,
+                ..Default::default()
             },
         ];
         high.tri_mat = high
@@ -553,6 +555,93 @@ mod tests {
         assert!(glb_str.contains("\"baseColorTexture\""), "baked multi-material GLB must embed baseColorTexture");
         assert!(glb_str.contains("\"metallicRoughnessTexture\""), "baked multi-material GLB must embed metallicRoughnessTexture (ORM)");
         assert!(glb_str.contains("\"normalTexture\"") && glb_str.contains("\"occlusionTexture\""));
+    }
+
+    #[test]
+    fn glb_textured_normal_and_metallic_roughness_transfer_bake_roundtrip() {
+        // Construct a single-material planar quad GLB with spatially varying PNG normal + MR maps
+        let mut src = Mesh::new("tex_card");
+        src.verts = vec![
+            crate::math::Vec3::new(-0.5, -0.5, 0.0),
+            crate::math::Vec3::new(0.5, -0.5, 0.0),
+            crate::math::Vec3::new(0.5, 0.5, 0.0),
+            crate::math::Vec3::new(-0.5, 0.5, 0.0),
+        ];
+        src.tris = vec![[0, 1, 2], [0, 2, 3]];
+        src.uvs = vec![
+            [crate::math::Vec2::new(0.0, 0.0), crate::math::Vec2::new(1.0, 0.0), crate::math::Vec2::new(1.0, 1.0)],
+            [crate::math::Vec2::new(0.0, 0.0), crate::math::Vec2::new(1.0, 1.0), crate::math::Vec2::new(0.0, 1.0)],
+        ];
+        let mut alb = vec![0u8; 4 * 4 * 4];
+        let mut nrm = vec![0u8; 4 * 4 * 4];
+        let mut mr = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let o = (y * 4 + x) * 4;
+                alb[o..o + 4].copy_from_slice(&[200, 120, 80, 255]);
+                // Left half tilts +X normal (R=220), right half tilts -X (R=35)
+                let nr = if x < 2 { 220 } else { 35 };
+                nrm[o..o + 4].copy_from_slice(&[nr, 128, 220, 255]);
+                // Left half matte (G=230), right half glossy + metallic (G=50, B=220)
+                let (rg, mb) = if x < 2 { (230, 0) } else { (50, 220) };
+                mr[o..o + 4].copy_from_slice(&[255, rg, mb, 255]);
+            }
+        }
+        let mk_tex = |rgba: Vec<u8>| Arc::new(Texture2D { width: 4, height: 4, rgba });
+        src.materials = vec![PbrMaterial {
+            name: "textured_pbr".into(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            emissive: [0.0, 0.0, 0.0],
+            albedo_tex: Some(mk_tex(alb)),
+            normal_tex: Some(mk_tex(nrm)),
+            metallic_roughness_tex: Some(mk_tex(mr)),
+        }];
+        src.tri_mat = vec![0, 0];
+
+        let mut low = src.clone();
+        let uv = unwrap_and_pack_uvs(&mut low, 45.0, 0.01);
+        let br = bake_pbr_maps(&low, &src, 64, 8).unwrap();
+        let orm_bytes = br.orm_png.as_ref().expect("orm_png missing");
+        let orm_img = decode_png(orm_bytes).unwrap();
+        let nrm_img = decode_png(&br.normal_png).unwrap();
+
+        let (mut min_r, mut max_r) = (255u8, 0u8);
+        let (mut min_nx, mut max_nx) = (255u8, 0u8);
+        let (mut min_ny, mut max_ny) = (255u8, 0u8);
+        for px in orm_img.rgba.chunks_exact(4) {
+            min_r = min_r.min(px[1]);
+            max_r = max_r.max(px[1]);
+        }
+        for px in nrm_img.rgba.chunks_exact(4) {
+            min_nx = min_nx.min(px[0]);
+            max_nx = max_nx.max(px[0]);
+            min_ny = min_ny.min(px[1]);
+            max_ny = max_ny.max(px[1]);
+        }
+        let max_n_span = max_nx.saturating_sub(min_nx).max(max_ny.saturating_sub(min_ny));
+        assert!(max_r.saturating_sub(min_r) > 100, "baked ORM roughness should preserve source MR variation ({min_r}..{max_r})");
+        assert!(max_n_span > 100, "baked normal should preserve source normalTexture detail (x:{min_nx}..{max_nx}, y:{min_ny}..{max_ny})");
+
+        let baked = AssetState {
+            mesh: low,
+            high_mesh: Some(Arc::new(src)),
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: Some(uv),
+            bake_report: Some(Arc::new(br)),
+            physics_report: None,
+            quad_report: None,
+            local_report: None,
+            audit_report: None,
+            fair_report: None,
+            stabilize_report: None,
+        };
+        let glb = export_glb(&baked, false);
+        let glb_str = String::from_utf8_lossy(&glb);
+        assert!(glb_str.contains("\"metallicRoughnessTexture\""), "single-mat textured-MR asset must emit packed metallicRoughnessTexture");
+        assert!(glb_str.contains("\"normalTexture\""));
     }
 
     #[test]
